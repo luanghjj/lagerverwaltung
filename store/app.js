@@ -362,6 +362,24 @@ async function haken(schein, z, an) {
   if (error) { z.abgehakt = !an; S.fehler = error.message; zeichne(); }
 }
 
+// Menge einer schon geplanten Position nachträglich ändern
+async function scheinMenge(sid, zid, v) {
+  const z = zeileById(sid, zid);
+  if (!z) return;
+  const m = mengeZahl(String(v ?? "").trim().replace(",", "."));
+  if (!(m > 0)) { toast("Menge muss über 0 liegen"); zeichne(); return; }
+  if (m === num(z.menge)) { zeichne(); return; }
+  const alt = z.menge;
+  z.menge = m; zeichne();
+  const { error } = await sb.from("transfer_items").update({ menge: m }).eq("id", zid);
+  if (error) { z.menge = alt; S.fehler = error.message; zeichne(); }
+}
+function scheinSchritt(sid, zid, d) {
+  const z = zeileById(sid, zid);
+  if (!z) return;
+  scheinMenge(sid, zid, Math.max(0, num(z.menge) + d));
+}
+
 // ── Einkauf ──
 // Liste gilt bis zum Liefertag; danach nur noch über die Datumsauswahl als Verlauf sichtbar.
 function ekTag() { return S.ekDatum || naechsterTermin(); }
@@ -853,16 +871,22 @@ function scheinGruppeHtml(gr) {
       <button type="button" onclick="scheinGruppeLoeschen('${esc(ids)}')" aria-label="Lieferschein löschen" class="w-8 h-8 rounded-lg text-red-400 hover:bg-red-50 flex items-center justify-center active:scale-90 transition-all shrink-0">${IC.x}</button>
     </div>
     <div class="divide-y divide-slate-100">
-      ${alle.map(({ s, z }) => `<div class="flex items-center gap-3 px-4 py-2.5">
+      ${alle.map(({ s, z }) => `<div class="flex items-center gap-2 px-4 py-2.5">
         <button type="button" onclick="haken(scheinById('${esc(s.id)}'),zeileById('${esc(s.id)}','${esc(z.id)}'),${!z.abgehakt})" aria-label="erledigt"
           class="w-6 h-6 rounded-lg border shrink-0 flex items-center justify-center transition-all ${z.abgehakt ? "bg-emerald-500 border-emerald-500 text-white" : "bg-white border-slate-300 text-transparent"}">${IC.check}</button>
         <div class="min-w-0 flex-1 ${z.abgehakt ? "line-through opacity-40" : ""}">
           <div class="flex items-center gap-1.5">
-            <span class="font-mono font-bold text-xs text-slate-500 shrink-0">${esc(z.menge)}</span>
-            ${einheitBadge(z.artId ? (S.artikel.find(a => a.id === z.artId)?.einheit || "") : (z.einheit || ""))}
             <span class="font-bold text-sm text-slate-900 truncate">${esc(zeilenName(z))}</span>
+            ${einheitBadge(z.artId ? (S.artikel.find(a => a.id === z.artId)?.einheit || "") : (z.einheit || ""))}
           </div>
           ${z.artId ? "" : `<div class="text-[11px] font-medium text-slate-400">Freitext · ohne Lagerbuchung</div>`}
+        </div>
+        <div class="flex items-center bg-white border border-slate-200 rounded-xl shrink-0">
+          <button type="button" ${S.busy ? "disabled" : ""} onclick="scheinSchritt('${esc(s.id)}','${esc(z.id)}',-1)" aria-label="Menge verringern" class="w-7 h-8 text-slate-500 font-bold active:scale-90 disabled:opacity-40">−</button>
+          <input type="text" inputmode="decimal" value="${esc(z.menge)}" aria-label="Menge im Lieferschein" ${S.busy ? "disabled" : ""}
+            onchange="scheinMenge('${esc(s.id)}','${esc(z.id)}',this.value)"
+            class="qty-input w-9 text-center font-mono font-bold text-sm text-slate-800 bg-transparent p-0"/>
+          <button type="button" ${S.busy ? "disabled" : ""} onclick="scheinSchritt('${esc(s.id)}','${esc(z.id)}',1)" aria-label="Menge erhöhen" class="w-7 h-8 text-blue-600 font-bold active:scale-90 disabled:opacity-40">+</button>
         </div>
       </div>`).join("")}
     </div>
