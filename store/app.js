@@ -2,10 +2,11 @@
 // Spricht Supabase direkt an. Kein Login: Name einmal fragen, auf dem Gerät merken.
 // "1234" (statt Name) schaltet den Admin-Modus frei → Liefertage hier in /store setzen.
 //
-// Lieferung: ein Schein = eine Route (Quell-Standort → Ziel-Standort) an einem Liefertag,
-// status "geplant" — der Bestand bleibt unberührt, bis "Lieferung abgeschlossen":
-// angehakte Positionen → Bestand Quelle minus, Ziel plus, Bewegungen umbuchung + eingang,
-// Status "empfangen". Nicht angehakt → Warnung, bei OK aus dem Schein entfernen.
+// Lieferung: ein Schein = eine Route (Quell-Standort → Ziel-Standort) an einem Liefertag.
+// "Planen" bucht sofort: Bestand Quelle minus, Ziel plus, Bewegungen umbuchung + eingang.
+// transfer_items.empfangen merkt sich, was schon im Bestand liegt — eine spätere
+// Mengenänderung bucht nur noch die Differenz, Löschen einer Position bucht sie zurück.
+// Bestand darf dabei ins Minus gehen.
 // Freitext-Zeilen werden beim Planen als echter Artikel gespeichert (oder an einen
 // vorhandenen mit gleichem Namen gehängt) und buchen dann ganz normal mit.
 //
@@ -152,6 +153,7 @@ function zeileAusDb(i) {
   return {
     id: i.id, artId: i.artikel_id || "", freitext: i.freitext || "",
     einheit: i.einheit || "", menge: num(i.menge) || (i.freitext ? i.menge : 0),
+    empfangen: i.empfangen == null ? null : num(i.empfangen),
     abgehakt: !!i.abgehakt
   };
 }
@@ -183,92 +185,65 @@ function buche(artId, sid, neu) {
   return { patch, lagerort };
 }
 
-// ── Lieferung abschließen (eine Route = ein Kartenstapel) ──
-async function abschliessenGruppe(ids) {
-  const gr = scheinGruppeByIds(ids);
-  if (!gr) return;
-  const alte = gr.scheine;
-  const alle = alte.flatMap(s => s.items.map(z => ({ s, z })));
-  const offen = alle.filter(x => !x.z.abgehakt);
-  if (offen.length && !await frage(
-    `Noch ${offen.length} ${offen.length === 1 ? "Position" : "Positionen"} nicht abgehakt`,
-    `<p>Diese Positionen werden aus dem Lieferschein entfernt und nicht gebucht:</p><ul class="mt-2 space-y-1">${offen.map(x => `<li class="text-sm font-medium text-slate-700">• ${esc(zeilenName(x.z))}</li>`).join("")}</ul>`,
-    "Entfernen & abschließen")) return;
-
-  const gebucht = alle.filter(x => x.z.abgehakt && x.z.artId);
-  const knapp = gebucht.filter(x => bestandVon(x.z.artId, gr.von_id) < num(x.z.menge))
-    .map(x => ({ z: x.z, ist: bestandVon(x.z.artId, gr.von_id) }));
-  if (knapp.length && !await frage(
-    "Bestand reicht nicht",
-    `<p>Bei ${knapp.length === 1 ? "dieser Position" : "diesen Positionen"} wird der Bestand negativ:</p><ul class="mt-2 space-y-1">${knapp.map(k => `<li class="text-sm font-medium text-slate-700">• ${esc(artikelName(k.z.artId))}: Bestand ${k.ist}, Lieferung ${num(k.z.menge)}</li>`).join("")}</ul>`,
-    "Trotzdem buchen")) return;
-
-  S.busy = true; zeichne();
-  try {
-    // Bestand direkt vor dem Buchen neu lesen — zwischen Laden und Abschließen kann gebucht worden sein
-    const artIds = [...new Set(gebucht.map(x => x.z.artId))];
-    if (artIds.length) {
-      const { data: frisch, error: fErr } = await sb.from("artikel_bestand")
-        .select("artikel_id,standort_id,ist_bestand,soll_bestand,lagerort,lagerort_split").in("artikel_id", artIds);
-      if (fErr) throw new Error(fErr.message);
-      (frisch || []).forEach(b => { (S.bestand[b.artikel_id] = S.bestand[b.artikel_id] || {})[b.standort_id] = b; });
-    }
-
-    const jetzt = new Date().toISOString();
-    for (const { z } of gebucht) {
-      const menge = num(z.menge);
-      const von = buche(z.artId, gr.von_id, bestandVon(z.artId, gr.von_id) - menge);
-      const nach = buche(z.artId, gr.nach_id, bestandVon(z.artId, gr.nach_id) + menge);
-      for (const [sid, res] of [[gr.von_id, von], [gr.nach_id, nach]]) {
-        const { data: upd, error } = await sb.from("artikel_bestand").update(res.patch)
-          .eq("artikel_id", z.artId).eq("standort_id", sid).select("artikel_id");
-        if (error) throw new Error(error.message);
-        if (!upd || !upd.length) {
-          const { error: iErr } = await sb.from("artikel_bestand").upsert(
-            { artikel_id: z.artId, standort_id: sid, ist_bestand: 0, soll_bestand: 0, mindestmenge: 0, lagerort: "", ...res.patch },
-            { onConflict: "artikel_id,standort_id", ignoreDuplicates: true });
-          if (iErr) throw new Error(iErr.message);
-        }
-        const row = (S.bestand[z.artId] = S.bestand[z.artId] || {})[sid] || {};
-        Object.assign(row, res.patch);
-        S.bestand[z.artId][sid] = row;
-      }
-      const { error: bErr } = await sb.from("bewegungen").insert([
-        { id: uid(), typ: "umbuchung", artikel_id: z.artId, standort_id: gr.von_id, ziel_standort_id: gr.nach_id, menge, datum: jetzt, benutzer: S.name, referenz: `UB→${nameOf(gr.nach_id)}`, notiz: `Lieferung ${alte[0].liefer_datum}`, lagerort: von.lagerort },
-        { id: uid(), typ: "eingang", artikel_id: z.artId, standort_id: gr.nach_id, menge, datum: jetzt, benutzer: S.name, referenz: `UB←${nameOf(gr.von_id)}`, notiz: `Lieferung ${nameOf(gr.von_id)}→${nameOf(gr.nach_id)}`, lagerort: nach.lagerort }
-      ]);
-      if (bErr) throw new Error(bErr.message);
-      const { error: zErr } = await sb.from("transfer_items").update({ empfangen: menge, diff: 0 }).eq("id", z.id);
-      if (zErr) throw new Error(zErr.message);
-    }
-    if (offen.length) {
-      const { error } = await sb.from("transfer_items").delete().in("id", offen.map(x => x.z.id));
-      if (error) throw new Error(error.message);
-    }
-    for (const s of alte) {
-      const meine = s.items.filter(z => z.abgehakt);
-      if (!meine.length) {
-        // nur leere Scheine (alles entfernt) verschwinden ganz
-        const { error } = await sb.from("transfers").delete().eq("id", s.id);
-        if (error) throw new Error(error.message);
-      } else {
-        const { error } = await sb.from("transfers").update({
-          status: "empfangen", empfangen_von: S.name, empfangen_am: jetzt,
-          empfangen_details: meine.filter(z => z.artId).map(z => ({ artId: z.artId, gesendet: num(z.menge), empfangen: num(z.menge), diff: 0 }))
-        }).eq("id", s.id);
-        if (error) throw new Error(error.message);
-        s.status = "empfangen"; s.empfangen_von = S.name; s.items = meine;
-        if (S.lfVerlauf && !S.lfVerlauf.some(x => x.id === s.id)) S.lfVerlauf.push(s);
-      }
-      S.scheine = S.scheine.filter(x => x.id !== s.id);
-    }
-    toast(`✓ Lieferung gebucht: ${gebucht.length} ${gebucht.length === 1 ? "Position" : "Positionen"}, ${nameOf(gr.von_id)} → ${nameOf(gr.nach_id)}`);
-  } catch (e) {
-    S.fehler = "Buchen fehlgeschlagen: " + e.message + " – bitte prüfen, ob alles angekommen ist.";
-  } finally {
-    S.busy = false; zeichne();
-  }
+// ── Bestand buchen ──
+// Bestand kurz vor dem Buchen neu lesen — zwischen Laden und Buchen kann anderswo gebucht sein.
+async function bestandFrisch(artIds) {
+  const ids = [...new Set(artIds.filter(Boolean))];
+  if (!ids.length) return;
+  const { data, error } = await sb.from("artikel_bestand")
+    .select("artikel_id,standort_id,ist_bestand,soll_bestand,lagerort,lagerort_split").in("artikel_id", ids);
+  if (error) throw new Error(error.message);
+  (data || []).forEach(b => { (S.bestand[b.artikel_id] = S.bestand[b.artikel_id] || {})[b.standort_id] = b; });
 }
+
+// Einen Standort-Bestand schreiben (update, sonst upsert) und im Speicher nachziehen.
+async function bestandSchreiben(artId, sid, res) {
+  const { data: upd, error } = await sb.from("artikel_bestand").update(res.patch)
+    .eq("artikel_id", artId).eq("standort_id", sid).select("artikel_id");
+  if (error) throw new Error(error.message);
+  if (!upd || !upd.length) {
+    const { error: iErr } = await sb.from("artikel_bestand").upsert(
+      { artikel_id: artId, standort_id: sid, ist_bestand: 0, soll_bestand: 0, mindestmenge: 0, lagerort: "", ...res.patch },
+      { onConflict: "artikel_id,standort_id", ignoreDuplicates: true });
+    if (iErr) throw new Error(iErr.message);
+  }
+  const row = (S.bestand[artId] = S.bestand[artId] || {})[sid] || {};
+  Object.assign(row, res.patch);
+  S.bestand[artId][sid] = row;
+}
+
+// Menge von Quelle → Ziel buchen, inkl. der zwei Bewegungszeilen.
+// Negative Menge bucht zurück (Ziel → Quelle), damit der Verlauf in Leserichtung bleibt.
+async function bewege(artId, vonId, nachId, menge, notiz) {
+  let m = num(menge);
+  if (!artId || !m) return;
+  let a = vonId, b = nachId, txt = notiz;
+  if (m < 0) { a = nachId; b = vonId; m = -m; txt = `${notiz} · zurück`; }
+  await bestandFrisch([artId]);
+  const ab = buche(artId, a, bestandVon(artId, a) - m);
+  const an = buche(artId, b, bestandVon(artId, b) + m);
+  await bestandSchreiben(artId, a, ab);
+  await bestandSchreiben(artId, b, an);
+  const jetzt = new Date().toISOString();
+  const { error } = await sb.from("bewegungen").insert([
+    { id: uid(), typ: "umbuchung", artikel_id: artId, standort_id: a, ziel_standort_id: b, menge: m, datum: jetzt, benutzer: S.name, referenz: `UB→${nameOf(b)}`, notiz: txt, lagerort: ab.lagerort },
+    { id: uid(), typ: "eingang", artikel_id: artId, standort_id: b, menge: m, datum: jetzt, benutzer: S.name, referenz: `UB←${nameOf(a)}`, notiz: `${notiz} · ${nameOf(a)}→${nameOf(b)}`, lagerort: an.lagerort }
+  ]);
+  if (error) throw new Error(error.message);
+}
+
+// Eine Position auf eine neue Menge bringen: nur die Differenz zu dem, was schon
+// im Bestand liegt (empfangen), wird gebucht.
+// Alte Positionen (empfangen null) gelten als ungebucht — die erste Änderung
+// bucht die ganze Menge, nicht nur den Unterschied zur angezeigten Zahl.
+async function zeileBuchen(s, z, m, notiz) {
+  const delta = num(m) - (z.empfangen == null ? 0 : num(z.empfangen));
+  if (z.artId && delta) await bewege(z.artId, s.von_id, s.nach_id, delta, notiz);
+  const { error } = await sb.from("transfer_items").update({ menge: num(m), empfangen: num(m), diff: 0 }).eq("id", z.id);
+  if (error) throw new Error(error.message);
+  z.empfangen = num(m);
+}
+
 
 function zeilenName(z) { return z.artId ? artikelName(z.artId) : (z.freitext || "—"); }
 function artikelName(id) { return S.artikel.find(a => a.id === id)?.name || "—"; }
@@ -318,22 +293,32 @@ async function scheinSpeichern() {
       });
     }
     const ziel = S.scheine.find(s => s.status === "geplant" && s.von_id === S.von && s.nach_id === S.nach && s.liefer_datum === datum);
+    const tid = ziel ? ziel.id : uid();
     if (ziel) {
-      const { error: iErr } = await sb.from("transfer_items").insert(rows.map(r => ({ ...r, transfer_id: ziel.id })));
+      const { error: iErr } = await sb.from("transfer_items").insert(rows.map(r => ({ ...r, transfer_id: tid })));
       if (iErr) throw new Error(iErr.message);
-      ziel.items.push(...rows.map(zeileAusDb));
-      toast(`${rows.length} ${rows.length === 1 ? "Position" : "Positionen"} zum bestehenden Schein hinzugefügt · ${datumLang(datum)}`);
     } else {
-      const id = uid();
       const { error } = await sb.from("transfers").insert({
-        id, von_id: S.von, nach_id: S.nach, datum: new Date().toISOString(),
+        id: tid, von_id: S.von, nach_id: S.nach, datum: new Date().toISOString(),
         benutzer: S.name, status: "geplant", liefer_datum: datum
       });
       if (error) throw new Error(error.message);
-      const { error: iErr } = await sb.from("transfer_items").insert(rows.map(r => ({ ...r, transfer_id: id })));
+      const { error: iErr } = await sb.from("transfer_items").insert(rows.map(r => ({ ...r, transfer_id: tid })));
       if (iErr) throw new Error(iErr.message);
-      S.scheine.unshift({ id, von_id: S.von, nach_id: S.nach, benutzer: S.name, status: "geplant", liefer_datum: datum, datum: new Date().toISOString(), items: rows.map(zeileAusDb) });
-      toast(`Lieferschein gespeichert · ${datumLang(datum)}`);
+    }
+    // sofort in den Bestand buchen — kein zweiter Bestätigungsschritt mehr
+    for (const r of rows) {
+      await bewege(r.artikel_id, S.von, S.nach, r.menge, `Lieferung ${datum}`);
+      r.empfangen = r.menge;
+      const { error: eErr } = await sb.from("transfer_items").update({ empfangen: r.menge, diff: 0 }).eq("id", r.id);
+      if (eErr) throw new Error(eErr.message);
+    }
+    if (ziel) {
+      ziel.items.push(...rows.map(zeileAusDb));
+      toast(`✓ ${rows.length} ${rows.length === 1 ? "Position" : "Positionen"} gebucht und zum Schein hinzugefügt · ${datumLang(datum)}`);
+    } else {
+      S.scheine.unshift({ id: tid, von_id: S.von, nach_id: S.nach, benutzer: S.name, status: "geplant", liefer_datum: datum, datum: new Date().toISOString(), items: rows.map(zeileAusDb) });
+      toast(`✓ Lieferschein gebucht · ${rows.length} ${rows.length === 1 ? "Position" : "Positionen"} · ${datumLang(datum)}`);
     }
     S.entwurf = [];
   } catch (e) {
@@ -345,14 +330,48 @@ async function scheinGruppeLoeschen(ids) {
   const gr = scheinGruppeByIds(ids);
   if (!gr) return;
   const anzahl = gr.scheine.reduce((n, s) => n + s.items.length, 0);
-  if (!await frage("Lieferschein löschen?", `<p>${esc(nameOf(gr.von_id))} → ${esc(nameOf(gr.nach_id))}, ${esc(datumLang(gr.scheine[0].liefer_datum))}</p><p>${anzahl} ${anzahl === 1 ? "Position" : "Positionen"} · noch nichts wurde gebucht.</p>`, "Löschen")) return;
-  const sids = gr.scheine.map(s => s.id);
-  const { error: iErr } = await sb.from("transfer_items").delete().in("transfer_id", sids);
-  if (iErr) { S.fehler = iErr.message; zeichne(); return; }
-  const { error } = await sb.from("transfers").delete().in("id", sids);
-  if (error) { S.fehler = error.message; zeichne(); return; }
-  S.scheine = S.scheine.filter(s => !sids.includes(s.id));
-  zeichne();
+  const gebucht = gr.scheine.reduce((n, s) => n + s.items.filter(z => z.artId && num(z.empfangen)).length, 0);
+  if (!await frage("Lieferschein löschen?", `<p>${esc(nameOf(gr.von_id))} → ${esc(nameOf(gr.nach_id))}, ${esc(datumLang(gr.scheine[0].liefer_datum))}</p><p>${anzahl} ${anzahl === 1 ? "Position" : "Positionen"} · ${gebucht ? "der Bestand wird um diese Mengen zurückgebucht." : "es ist noch nichts gebucht."}</p>`, gebucht ? "Löschen & zurückbuchen" : "Löschen")) return;
+  S.busy = true; zeichne();
+  try {
+    for (const s of gr.scheine) {
+      for (const z of s.items) {
+        const m = z.empfangen == null ? 0 : num(z.empfangen);
+        if (z.artId && m) await bewege(z.artId, s.von_id, s.nach_id, -m, `Schein gelöscht · Lieferung ${s.liefer_datum}`);
+      }
+    }
+    const sids = gr.scheine.map(s => s.id);
+    const { error: iErr } = await sb.from("transfer_items").delete().in("transfer_id", sids);
+    if (iErr) throw new Error(iErr.message);
+    const { error } = await sb.from("transfers").delete().in("id", sids);
+    if (error) throw new Error(error.message);
+    S.scheine = S.scheine.filter(s => !sids.includes(s.id));
+    toast(gebucht ? "Lieferschein gelöscht · Bestand zurückgebucht" : "Lieferschein gelöscht");
+  } catch (e) {
+    S.fehler = "Löschen fehlgeschlagen: " + e.message;
+  } finally { S.busy = false; zeichne(); }
+}
+
+// Eine einzelne Position entfernen — was gebucht ist, wird zurückgebucht.
+async function zeileLoeschen(sid, zid) {
+  const s = scheinById(sid), z = zeileById(sid, zid);
+  if (!s || !z || S.busy) return;
+  S.busy = true; zeichne();
+  try {
+    const gebucht = z.empfangen == null ? 0 : num(z.empfangen);
+    if (z.artId && gebucht) await bewege(z.artId, s.von_id, s.nach_id, -gebucht, `Position entfernt · Lieferung ${s.liefer_datum}`);
+    const { error } = await sb.from("transfer_items").delete().eq("id", zid);
+    if (error) throw new Error(error.message);
+    s.items = s.items.filter(x => x.id !== zid);
+    if (!s.items.length) {
+      const { error: tErr } = await sb.from("transfers").delete().eq("id", s.id);
+      if (tErr) throw new Error(tErr.message);
+      S.scheine = S.scheine.filter(x => x.id !== s.id);
+    }
+    toast(gebucht ? `Position entfernt · ${gebucht} zurückgebucht` : "Position entfernt");
+  } catch (e) {
+    S.fehler = "Entfernen fehlgeschlagen: " + e.message;
+  } finally { S.busy = false; zeichne(); }
 }
 
 async function haken(schein, z, an) {
@@ -362,17 +381,21 @@ async function haken(schein, z, an) {
   if (error) { z.abgehakt = !an; S.fehler = error.message; zeichne(); }
 }
 
-// Menge einer schon geplanten Position nachträglich ändern
+// Menge einer schon geplanten Position ändern — gebucht wird nur die Differenz
 async function scheinMenge(sid, zid, v) {
-  const z = zeileById(sid, zid);
-  if (!z) return;
+  const s = scheinById(sid), z = zeileById(sid, zid);
+  if (!s || !z || S.busy) return;
   const m = mengeZahl(String(v ?? "").trim().replace(",", "."));
   if (!(m > 0)) { toast("Menge muss über 0 liegen"); zeichne(); return; }
   if (m === num(z.menge)) { zeichne(); return; }
-  const alt = z.menge;
-  z.menge = m; zeichne();
-  const { error } = await sb.from("transfer_items").update({ menge: m }).eq("id", zid);
-  if (error) { z.menge = alt; S.fehler = error.message; zeichne(); }
+  const altM = z.menge, altE = z.empfangen;
+  z.menge = m; S.busy = true; zeichne();
+  try {
+    await zeileBuchen(s, z, m, `Menge ${altM}→${m} · Lieferung ${s.liefer_datum}`);
+  } catch (e) {
+    z.menge = altM; z.empfangen = altE;
+    S.fehler = "Ändern fehlgeschlagen: " + e.message;
+  } finally { S.busy = false; zeichne(); }
 }
 function scheinSchritt(sid, zid, d) {
   const z = zeileById(sid, zid);
@@ -654,7 +677,7 @@ function lieferungHtml(termin, fehler) {
     ${fehler}
     <main class="flex-1 overflow-y-auto px-4 pt-3 pb-10 space-y-3 no-scrollbar">
       ${altOffen ? `<button type="button" onclick="lfWahlOeffnen()" class="w-full text-left px-3.5 py-2.5 rounded-2xl bg-amber-50 border border-amber-100 text-amber-800 text-xs font-semibold">
-        ${altOffen} ${altOffen === 1 ? "Lieferschein" : "Lieferscheine"} aus vergangenen Tagen noch nicht abgeschlossen – antippen zum Ansehen</button>` : ""}
+        ${altOffen} ${altOffen === 1 ? "Lieferschein" : "Lieferscheine"} aus vergangenen Tagen noch offen – antippen zum Ansehen</button>` : ""}
       ${neuScheinHtml(tage)}
       ${daten.length ? daten.map(d => {
         const gruppen2 = nachRouteGruppen(gruppen[d]);
@@ -888,11 +911,8 @@ function scheinGruppeHtml(gr) {
             class="qty-input w-9 text-center font-mono font-bold text-sm text-slate-800 bg-transparent p-0"/>
           <button type="button" ${S.busy ? "disabled" : ""} onclick="scheinSchritt('${esc(s.id)}','${esc(z.id)}',1)" aria-label="Menge erhöhen" class="w-7 h-8 text-blue-600 font-bold active:scale-90 disabled:opacity-40">+</button>
         </div>
+        <button type="button" ${S.busy ? "disabled" : ""} onclick="zeileLoeschen('${esc(s.id)}','${esc(z.id)}')" aria-label="Position entfernen" class="w-7 h-7 rounded-lg text-red-400 hover:bg-red-50 flex items-center justify-center active:scale-90 transition-all shrink-0 disabled:opacity-40">${IC.x}</button>
       </div>`).join("")}
-    </div>
-    <div class="px-3 py-3 border-t border-slate-100">
-      <button type="button" ${S.busy || !erledigt ? "disabled" : ""} onclick="abschliessenGruppe('${esc(ids)}')"
-        class="w-full py-2.5 rounded-xl bg-blue-600 text-white text-xs font-bold transition-all active:scale-[0.98] disabled:bg-slate-300 flex items-center justify-center gap-1.5">${IC.check} Lieferung abgeschlossen</button>
     </div>
   </div>`;
 }
