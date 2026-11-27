@@ -6,7 +6,8 @@
 // status "geplant" — der Bestand bleibt unberührt, bis "Lieferung abgeschlossen":
 // angehakte Positionen → Bestand Quelle minus, Ziel plus, Bewegungen umbuchung + eingang,
 // Status "empfangen". Nicht angehakt → Warnung, bei OK aus dem Schein entfernen.
-// Freitext-Zeilen berühren den Bestand nie.
+// Freitext-Zeilen werden beim Planen als echter Artikel gespeichert (oder an einen
+// vorhandenen mit gleichem Namen gehängt) und buchen dann ganz normal mit.
 //
 // Einkauf: Menge pro Standort und Liefertag notieren, beim Einkauf "gekauft" abhaken. Keine Lagerwirkung.
 
@@ -78,6 +79,14 @@ const heute = () => { const d = new Date(); return `${d.getFullYear()}-${String(
 const num = v => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
 const standort = id => S.standorte.find(s => s.id === id);
 const nameOf = id => standort(id)?.name || "?";
+const normName = s => String(s || "").toLowerCase().normalize("NFD")
+  .replace(/[̀-ͯ]/g, "").replace(/đ/g, "d").replace(/[^a-z0-9]+/g, " ").trim();
+// Einheit als eigene, gut lesbare Marke statt grauem Fließtext
+function einheitBadge(e) {
+  const t = String(e || "").trim();
+  if (!t) return "";
+  return `<span class="shrink-0 rounded-md bg-slate-100 border border-slate-200/80 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-600 leading-none">${esc(t)}</span>`;
+}
 
 function datumLang(iso) {
   if (!iso) return "";
@@ -174,17 +183,21 @@ function buche(artId, sid, neu) {
   return { patch, lagerort };
 }
 
-// ── Lieferung abschließen ──
-async function abschliessen(schein) {
-  const offen = schein.items.filter(z => !z.abgehakt);
+// ── Lieferung abschließen (eine Route = ein Kartenstapel) ──
+async function abschliessenGruppe(ids) {
+  const gr = scheinGruppeByIds(ids);
+  if (!gr) return;
+  const alte = gr.scheine;
+  const alle = alte.flatMap(s => s.items.map(z => ({ s, z })));
+  const offen = alle.filter(x => !x.z.abgehakt);
   if (offen.length && !await frage(
     `Noch ${offen.length} ${offen.length === 1 ? "Position" : "Positionen"} nicht abgehakt`,
-    `<p>Diese Positionen werden aus dem Lieferschein entfernt und nicht gebucht:</p><ul class="mt-2 space-y-1">${offen.map(z => `<li class="text-sm font-medium text-slate-700">• ${esc(zeilenName(z))}</li>`).join("")}</ul>`,
+    `<p>Diese Positionen werden aus dem Lieferschein entfernt und nicht gebucht:</p><ul class="mt-2 space-y-1">${offen.map(x => `<li class="text-sm font-medium text-slate-700">• ${esc(zeilenName(x.z))}</li>`).join("")}</ul>`,
     "Entfernen & abschließen")) return;
 
-  const gebucht = schein.items.filter(z => z.abgehakt && z.artId);
-  const knapp = gebucht.filter(z => bestandVon(z.artId, schein.von_id) < num(z.menge))
-    .map(z => ({ z, ist: bestandVon(z.artId, schein.von_id) }));
+  const gebucht = alle.filter(x => x.z.abgehakt && x.z.artId);
+  const knapp = gebucht.filter(x => bestandVon(x.z.artId, gr.von_id) < num(x.z.menge))
+    .map(x => ({ z: x.z, ist: bestandVon(x.z.artId, gr.von_id) }));
   if (knapp.length && !await frage(
     "Bestand reicht nicht",
     `<p>Bei ${knapp.length === 1 ? "dieser Position" : "diesen Positionen"} wird der Bestand negativ:</p><ul class="mt-2 space-y-1">${knapp.map(k => `<li class="text-sm font-medium text-slate-700">• ${esc(artikelName(k.z.artId))}: Bestand ${k.ist}, Lieferung ${num(k.z.menge)}</li>`).join("")}</ul>`,
@@ -193,20 +206,20 @@ async function abschliessen(schein) {
   S.busy = true; zeichne();
   try {
     // Bestand direkt vor dem Buchen neu lesen — zwischen Laden und Abschließen kann gebucht worden sein
-    const ids = [...new Set(gebucht.map(z => z.artId))];
-    if (ids.length) {
+    const artIds = [...new Set(gebucht.map(x => x.z.artId))];
+    if (artIds.length) {
       const { data: frisch, error: fErr } = await sb.from("artikel_bestand")
-        .select("artikel_id,standort_id,ist_bestand,soll_bestand,lagerort,lagerort_split").in("artikel_id", ids);
+        .select("artikel_id,standort_id,ist_bestand,soll_bestand,lagerort,lagerort_split").in("artikel_id", artIds);
       if (fErr) throw new Error(fErr.message);
       (frisch || []).forEach(b => { (S.bestand[b.artikel_id] = S.bestand[b.artikel_id] || {})[b.standort_id] = b; });
     }
 
     const jetzt = new Date().toISOString();
-    for (const z of gebucht) {
+    for (const { z } of gebucht) {
       const menge = num(z.menge);
-      const von = buche(z.artId, schein.von_id, bestandVon(z.artId, schein.von_id) - menge);
-      const nach = buche(z.artId, schein.nach_id, bestandVon(z.artId, schein.nach_id) + menge);
-      for (const [sid, res] of [[schein.von_id, von], [schein.nach_id, nach]]) {
+      const von = buche(z.artId, gr.von_id, bestandVon(z.artId, gr.von_id) - menge);
+      const nach = buche(z.artId, gr.nach_id, bestandVon(z.artId, gr.nach_id) + menge);
+      for (const [sid, res] of [[gr.von_id, von], [gr.nach_id, nach]]) {
         const { data: upd, error } = await sb.from("artikel_bestand").update(res.patch)
           .eq("artikel_id", z.artId).eq("standort_id", sid).select("artikel_id");
         if (error) throw new Error(error.message);
@@ -221,27 +234,35 @@ async function abschliessen(schein) {
         S.bestand[z.artId][sid] = row;
       }
       const { error: bErr } = await sb.from("bewegungen").insert([
-        { id: uid(), typ: "umbuchung", artikel_id: z.artId, standort_id: schein.von_id, ziel_standort_id: schein.nach_id, menge, datum: jetzt, benutzer: S.name, referenz: `UB→${nameOf(schein.nach_id)}`, notiz: `Lieferung ${schein.liefer_datum}`, lagerort: von.lagerort },
-        { id: uid(), typ: "eingang", artikel_id: z.artId, standort_id: schein.nach_id, menge, datum: jetzt, benutzer: S.name, referenz: `UB←${nameOf(schein.von_id)}`, notiz: `Lieferung ${nameOf(schein.von_id)}→${nameOf(schein.nach_id)}`, lagerort: nach.lagerort }
+        { id: uid(), typ: "umbuchung", artikel_id: z.artId, standort_id: gr.von_id, ziel_standort_id: gr.nach_id, menge, datum: jetzt, benutzer: S.name, referenz: `UB→${nameOf(gr.nach_id)}`, notiz: `Lieferung ${alte[0].liefer_datum}`, lagerort: von.lagerort },
+        { id: uid(), typ: "eingang", artikel_id: z.artId, standort_id: gr.nach_id, menge, datum: jetzt, benutzer: S.name, referenz: `UB←${nameOf(gr.von_id)}`, notiz: `Lieferung ${nameOf(gr.von_id)}→${nameOf(gr.nach_id)}`, lagerort: nach.lagerort }
       ]);
       if (bErr) throw new Error(bErr.message);
       const { error: zErr } = await sb.from("transfer_items").update({ empfangen: menge, diff: 0 }).eq("id", z.id);
       if (zErr) throw new Error(zErr.message);
     }
     if (offen.length) {
-      const { error } = await sb.from("transfer_items").delete().in("id", offen.map(z => z.id));
+      const { error } = await sb.from("transfer_items").delete().in("id", offen.map(x => x.z.id));
       if (error) throw new Error(error.message);
     }
-    const { error: tErr } = await sb.from("transfers").update({
-      status: "empfangen", empfangen_von: S.name, empfangen_am: jetzt,
-      empfangen_details: gebucht.map(z => ({ artId: z.artId, gesendet: num(z.menge), empfangen: num(z.menge), diff: 0 }))
-    }).eq("id", schein.id);
-    if (tErr) throw new Error(tErr.message);
-    schein.status = "empfangen"; schein.empfangen_von = S.name;
-    schein.items = schein.items.filter(z => z.abgehakt);
-    S.scheine = S.scheine.filter(s => s.id !== schein.id);
-    if (S.lfVerlauf && !S.lfVerlauf.some(s => s.id === schein.id)) S.lfVerlauf.push(schein);
-    toast(`✓ Lieferung gebucht: ${gebucht.length} ${gebucht.length === 1 ? "Position" : "Positionen"}, ${nameOf(schein.von_id)} → ${nameOf(schein.nach_id)}`);
+    for (const s of alte) {
+      const meine = s.items.filter(z => z.abgehakt);
+      if (!meine.length) {
+        // nur leere Scheine (alles entfernt) verschwinden ganz
+        const { error } = await sb.from("transfers").delete().eq("id", s.id);
+        if (error) throw new Error(error.message);
+      } else {
+        const { error } = await sb.from("transfers").update({
+          status: "empfangen", empfangen_von: S.name, empfangen_am: jetzt,
+          empfangen_details: meine.filter(z => z.artId).map(z => ({ artId: z.artId, gesendet: num(z.menge), empfangen: num(z.menge), diff: 0 }))
+        }).eq("id", s.id);
+        if (error) throw new Error(error.message);
+        s.status = "empfangen"; s.empfangen_von = S.name; s.items = meine;
+        if (S.lfVerlauf && !S.lfVerlauf.some(x => x.id === s.id)) S.lfVerlauf.push(s);
+      }
+      S.scheine = S.scheine.filter(x => x.id !== s.id);
+    }
+    toast(`✓ Lieferung gebucht: ${gebucht.length} ${gebucht.length === 1 ? "Position" : "Positionen"}, ${nameOf(gr.von_id)} → ${nameOf(gr.nach_id)}`);
   } catch (e) {
     S.fehler = "Buchen fehlgeschlagen: " + e.message + " – bitte prüfen, ob alles angekommen ist.";
   } finally {
@@ -252,42 +273,85 @@ async function abschliessen(schein) {
 function zeilenName(z) { return z.artId ? artikelName(z.artId) : (z.freitext || "—"); }
 function artikelName(id) { return S.artikel.find(a => a.id === id)?.name || "—"; }
 
+// Freitext-Zeile → echter Artikel: vorhandenen suchen, sonst neu anlegen
+async function artikelAusFreitext(text, einheit) {
+  const n = normName(text);
+  const da = S.artikel.find(a => !a.deleted_at && normName(a.name) === n);
+  if (da) return da;
+  const neu = {
+    id: uid(), name: String(text).trim(), name_vi: "",
+    einheit: String(einheit || "").trim() || "Stk.", status: "active", deleted_at: null
+  };
+  const { error } = await sb.from("artikel").insert({
+    id: neu.id, name: neu.name, name_vi: "", einheit: neu.einheit, status: "active", created_by: S.name
+  });
+  if (error) throw new Error(error.message);
+  S.artikel.push(neu);
+  S.artikel.sort((a, b) => a.name.localeCompare(b.name, "de"));
+  return neu;
+}
+
 // ── Schein speichern (eine Route) ──
+// Gibt es für dieselbe Route + denselben Liefertag schon einen offenen Schein,
+// wird angehängt statt ein zweiter Schein erzeugt.
 async function scheinSpeichern() {
   const datum = kommendeTermine().includes(S.datum) ? S.datum : naechsterTermin();
   if (!datum) { S.fehler = "Kein Liefertag gesetzt."; zeichne(); return; }
   if (S.von === S.nach) { S.fehler = "Quell- und Ziel-Standort müssen verschieden sein."; zeichne(); return; }
-  const zeilen = S.entwurf.filter(z => z.artId || z.freitext.trim());
+  const zeilen = S.entwurf.filter(z => z.artId || (z.freitext || "").trim());
   if (!zeilen.length) return;
   if (zeilen.some(z => !(mengeZahl(z.menge) > 0))) { S.fehler = "Bitte bei jeder Position eine Menge über 0 eintragen."; zeichne(); return; }
   S.busy = true; zeichne();
   try {
-    const id = uid();
-    const { error } = await sb.from("transfers").insert({
-      id, von_id: S.von, nach_id: S.nach, datum: new Date().toISOString(),
-      benutzer: S.name, status: "geplant", liefer_datum: datum
-    });
-    if (error) throw new Error(error.message);
-    const rows = zeilen.map(z => ({
-      id: uid(), transfer_id: id, artikel_id: z.artId || null,
-      freitext: z.artId ? "" : z.freitext.trim(), einheit: z.einheit || "",
-      menge: mengeZahl(z.menge), abgehakt: false
-    }));
-    const { error: iErr } = await sb.from("transfer_items").insert(rows);
-    if (iErr) throw new Error(iErr.message);
-    S.scheine.unshift({ id, von_id: S.von, nach_id: S.nach, benutzer: S.name, status: "geplant", liefer_datum: datum, datum: new Date().toISOString(), items: rows.map(zeileAusDb) });
+    const rows = [];
+    for (const z of zeilen) {
+      let artId = z.artId;
+      let einheit = z.einheit || "";
+      if (!artId) {
+        const art = await artikelAusFreitext(z.freitext, z.einheit);
+        artId = art.id;
+        einheit = art.einheit || einheit;
+      }
+      rows.push({
+        id: uid(), artikel_id: artId, freitext: "",
+        einheit, menge: mengeZahl(z.menge), abgehakt: false
+      });
+    }
+    const ziel = S.scheine.find(s => s.status === "geplant" && s.von_id === S.von && s.nach_id === S.nach && s.liefer_datum === datum);
+    if (ziel) {
+      const { error: iErr } = await sb.from("transfer_items").insert(rows.map(r => ({ ...r, transfer_id: ziel.id })));
+      if (iErr) throw new Error(iErr.message);
+      ziel.items.push(...rows.map(zeileAusDb));
+      toast(`${rows.length} ${rows.length === 1 ? "Position" : "Positionen"} zum bestehenden Schein hinzugefügt · ${datumLang(datum)}`);
+    } else {
+      const id = uid();
+      const { error } = await sb.from("transfers").insert({
+        id, von_id: S.von, nach_id: S.nach, datum: new Date().toISOString(),
+        benutzer: S.name, status: "geplant", liefer_datum: datum
+      });
+      if (error) throw new Error(error.message);
+      const { error: iErr } = await sb.from("transfer_items").insert(rows.map(r => ({ ...r, transfer_id: id })));
+      if (iErr) throw new Error(iErr.message);
+      S.scheine.unshift({ id, von_id: S.von, nach_id: S.nach, benutzer: S.name, status: "geplant", liefer_datum: datum, datum: new Date().toISOString(), items: rows.map(zeileAusDb) });
+      toast(`Lieferschein gespeichert · ${datumLang(datum)}`);
+    }
     S.entwurf = [];
-    toast(`Lieferschein gespeichert · ${datumLang(datum)}`);
   } catch (e) {
     S.fehler = "Speichern fehlgeschlagen: " + e.message;
   } finally { S.busy = false; zeichne(); }
 }
 
-async function scheinLoeschen(schein) {
-  if (!await frage("Lieferschein löschen?", `<p>${esc(nameOf(schein.von_id))} → ${esc(nameOf(schein.nach_id))}, ${esc(datumLang(schein.liefer_datum))}</p><p>Noch nichts wurde gebucht.</p>`, "Löschen")) return;
-  const { error } = await sb.from("transfers").delete().eq("id", schein.id);
+async function scheinGruppeLoeschen(ids) {
+  const gr = scheinGruppeByIds(ids);
+  if (!gr) return;
+  const anzahl = gr.scheine.reduce((n, s) => n + s.items.length, 0);
+  if (!await frage("Lieferschein löschen?", `<p>${esc(nameOf(gr.von_id))} → ${esc(nameOf(gr.nach_id))}, ${esc(datumLang(gr.scheine[0].liefer_datum))}</p><p>${anzahl} ${anzahl === 1 ? "Position" : "Positionen"} · noch nichts wurde gebucht.</p>`, "Löschen")) return;
+  const sids = gr.scheine.map(s => s.id);
+  const { error: iErr } = await sb.from("transfer_items").delete().in("transfer_id", sids);
+  if (iErr) { S.fehler = iErr.message; zeichne(); return; }
+  const { error } = await sb.from("transfers").delete().in("id", sids);
   if (error) { S.fehler = error.message; zeichne(); return; }
-  S.scheine = S.scheine.filter(s => s.id !== schein.id);
+  S.scheine = S.scheine.filter(s => !sids.includes(s.id));
   zeichne();
 }
 
@@ -574,9 +638,12 @@ function lieferungHtml(termin, fehler) {
       ${altOffen ? `<button type="button" onclick="lfWahlOeffnen()" class="w-full text-left px-3.5 py-2.5 rounded-2xl bg-amber-50 border border-amber-100 text-amber-800 text-xs font-semibold">
         ${altOffen} ${altOffen === 1 ? "Lieferschein" : "Lieferscheine"} aus vergangenen Tagen noch nicht abgeschlossen – antippen zum Ansehen</button>` : ""}
       ${neuScheinHtml(tage)}
-      ${daten.length ? daten.map(d => `
-        <h2 class="px-1 pt-2 text-[11px] font-bold uppercase tracking-wider ${d === termin ? "text-blue-600" : "text-slate-400"}">${esc(datumLang(d))}${d === termin ? " · nächste" : ""} · ${gruppen[d].length}</h2>
-        ${nachRoute(gruppen[d]).map(scheinHtml).join("")}`).join("")
+      ${daten.length ? daten.map(d => {
+        const gruppen2 = nachRouteGruppen(gruppen[d]);
+        return `
+        <h2 class="px-1 pt-2 text-[11px] font-bold uppercase tracking-wider ${d === termin ? "text-blue-600" : "text-slate-400"}">${esc(datumLang(d))}${d === termin ? " · nächste" : ""} · ${gruppen2.length}</h2>
+        ${gruppen2.map(scheinGruppeHtml).join("")}`;
+      }).join("")
         : `<div class="px-1 py-6 text-center text-xs font-medium text-slate-300 italic">Noch keine Lieferung geplant</div>`}
     </main>
     ${S.lfWahl ? lfWahlHtml() : ""}`;
@@ -584,8 +651,8 @@ function lieferungHtml(termin, fehler) {
 
 function lfVerlaufHtml(termin, fehler) {
   const d = S.lfDatum;
-  const offen = S.scheine.filter(s => s.liefer_datum === d);
-  const fertig = (S.lfVerlauf || []).filter(s => s.liefer_datum === d && s.status !== "geplant" && !offen.some(o => o.id === s.id));
+  const offen = nachRouteGruppen(S.scheine.filter(s => s.liefer_datum === d));
+  const fertig = nachRouteGruppen((S.lfVerlauf || []).filter(s => s.liefer_datum === d && s.status !== "geplant"));
   return `
     ${kopf("Lieferung", "Verlauf", lfDatumKnopf(termin))}
     </header>
@@ -595,24 +662,27 @@ function lfVerlaufHtml(termin, fehler) {
         <span>Verlauf · ${esc(datumLang(d))}</span>
         <button type="button" onclick="lfTagWaehlen('')" class="shrink-0 text-blue-600 font-bold">Zu kommenden Lieferungen</button>
       </div>
-      ${nachRoute(offen).map(scheinHtml).join("")}
-      ${nachRoute(fertig).map(scheinFertigHtml).join("")}
+      ${offen.map(scheinGruppeHtml).join("")}
+      ${fertig.map(scheinGruppeFertigHtml).join("")}
       ${!offen.length && !fertig.length ? `<p class="py-10 text-center text-xs font-medium text-slate-400">Keine Lieferscheine an diesem Tag</p>` : ""}
     </main>
     ${S.lfWahl ? lfWahlHtml() : ""}`;
 }
-function scheinFertigHtml(s) {
+function scheinGruppeFertigHtml(gr) {
+  const alle = gr.scheine.flatMap(s => s.items);
+  const leute = [...new Set(gr.scheine.map(s => s.empfangen_von).filter(Boolean))];
   return `<div class="bg-white border border-slate-200/80 rounded-2xl shadow-soft overflow-hidden">
     <div class="flex items-center justify-between gap-2 px-4 py-3 border-b border-slate-100">
       <div class="min-w-0">
-        <h3 class="text-sm font-extrabold text-slate-900 flex items-center gap-1.5">${esc(nameOf(s.von_id))} <span class="text-slate-300">${IC.arrow}</span> ${esc(nameOf(s.nach_id))}</h3>
-        <p class="text-[11px] font-medium text-slate-400 mt-0.5">${s.items.length} ${s.items.length === 1 ? "Position" : "Positionen"}${s.empfangen_von ? " · abgeschlossen von " + esc(s.empfangen_von) : ""}</p>
+        <h3 class="text-sm font-extrabold text-slate-900 flex items-center gap-1.5">${esc(nameOf(gr.von_id))} <span class="text-slate-300">${IC.arrow}</span> ${esc(nameOf(gr.nach_id))}</h3>
+        <p class="text-[11px] font-medium text-slate-400 mt-0.5">${alle.length} ${alle.length === 1 ? "Position" : "Positionen"}${leute.length ? " · abgeschlossen von " + esc(leute.join(", ")) : ""}</p>
       </div>
       <span class="shrink-0 text-[10px] font-bold uppercase text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full">gebucht</span>
     </div>
     <div class="divide-y divide-slate-100">
-      ${s.items.map(z => `<div class="flex items-baseline gap-1.5 px-4 py-2.5">
-        <span class="font-mono font-bold text-xs text-slate-500 shrink-0">${esc(z.menge)} ${esc(z.artId ? (S.artikel.find(a => a.id === z.artId)?.einheit || "") : (z.einheit || ""))}</span>
+      ${alle.map(z => `<div class="flex items-center gap-1.5 px-4 py-2.5">
+        <span class="font-mono font-bold text-xs text-slate-500 shrink-0">${esc(z.menge)}</span>
+        ${einheitBadge(z.artId ? (S.artikel.find(a => a.id === z.artId)?.einheit || "") : (z.einheit || ""))}
         <span class="font-bold text-sm text-slate-900 truncate">${esc(zeilenName(z))}</span>
         ${z.artId ? "" : `<span class="text-[11px] font-medium text-slate-400 shrink-0">· Freitext</span>`}
       </div>`).join("")}
@@ -674,10 +744,23 @@ function lfWahlHtml() {
   </div>`;
 }
 
-// Scheine eines Tages nach Route sortieren (Quelle, dann Ziel, Reihenfolge wie STORE_IDS)
-function nachRoute(liste) {
+// Scheine desselben Tages mit gleicher Route zu einem Stapel bündeln
+function nachRouteGruppen(liste) {
   const pos = id => { const i = STORE_IDS.indexOf(id); return i < 0 ? 99 : i; };
-  return [...liste].sort((a, b) => pos(a.von_id) - pos(b.von_id) || pos(a.nach_id) - pos(b.nach_id) || String(a.datum).localeCompare(String(b.datum)));
+  const map = new Map();
+  for (const s of liste) {
+    const k = s.von_id + "→" + s.nach_id;
+    if (!map.has(k)) map.set(k, { von_id: s.von_id, nach_id: s.nach_id, scheine: [] });
+    map.get(k).scheine.push(s);
+  }
+  const gr = [...map.values()];
+  gr.forEach(g => g.scheine.sort((a, b) => String(a.datum).localeCompare(String(b.datum))));
+  return gr.sort((a, b) => pos(a.von_id) - pos(b.von_id) || pos(a.nach_id) - pos(b.nach_id));
+}
+function scheinGruppeByIds(ids) {
+  const liste = String(ids || "").split(",").map(scheinById).filter(Boolean);
+  if (!liste.length) return null;
+  return { von_id: liste[0].von_id, nach_id: liste[0].nach_id, scheine: liste };
 }
 
 function neuScheinHtml(tage) {
@@ -716,11 +799,14 @@ function neuScheinHtml(tage) {
         <div id="treffer">${trefferHtml()}</div>
       </div>
       <div class="flex gap-2">
-        <input type="text" id="frei" placeholder="Freitext (ohne Lagerbuchung)"
+        <input type="text" id="frei" placeholder="Neuer Artikel"
           class="flex-1 min-w-0 px-2.5 py-2 bg-white border border-slate-200 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"/>
+        <input type="text" id="freiEinheit" placeholder="Einheit"
+          class="w-[74px] shrink-0 px-2.5 py-2 bg-white border border-slate-200 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"/>
         <button type="button" onclick="zeileFrei()"
-          class="px-3 py-2 rounded-xl bg-white border border-slate-200 text-slate-600 text-xs font-bold active:scale-[0.97] transition-all shrink-0">+ Freitext</button>
+          class="px-3 py-2 rounded-xl bg-white border border-slate-200 text-slate-600 text-xs font-bold active:scale-[0.97] transition-all shrink-0">+ Neu</button>
       </div>
+      <p class="px-1 text-[10px] font-medium text-slate-400">Neue Artikel werden beim Planen gespeichert und sind danach in der Suche.</p>
       ${S.entwurf.length ? `<p class="px-1 pt-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">Artikel · Menge</p>` : ""}
       ${S.entwurf.map((z, i) => entwurfZeileHtml(z, i)).join("")}
       ${S.entwurf.length ? `<button type="button" ${S.busy || S.von === S.nach ? "disabled" : ""} onclick="scheinSpeichern()"
@@ -731,11 +817,14 @@ function neuScheinHtml(tage) {
 
 function entwurfZeileHtml(z, i) {
   const einheit = z.artId ? (S.artikel.find(a => a.id === z.artId)?.einheit || "") : (z.einheit || "");
-  const info = z.artId ? `${esc(einheit)}${einheit ? " · " : ""}${bestandVon(z.artId, S.von)} im Lager` : "Freitext · ohne Lagerbuchung";
+  const info = z.artId ? `${bestandVon(z.artId, S.von)} im Lager` : "Neu · wird beim Planen gespeichert";
   return `<div class="flex items-center gap-2 px-3 py-2 bg-slate-50 border border-slate-200/80 rounded-xl">
     <div class="min-w-0 flex-1">
-      <div class="text-xs font-bold text-slate-900 truncate">${esc(z.artId ? artikelName(z.artId) : z.freitext)}</div>
-      <div class="text-[10px] font-medium text-slate-400 truncate">${info}</div>
+      <div class="flex items-center gap-1.5">
+        <span class="text-xs font-bold text-slate-900 truncate">${esc(z.artId ? artikelName(z.artId) : z.freitext)}</span>
+        ${einheitBadge(einheit)}
+      </div>
+      <div class="text-[10px] font-medium text-slate-400 truncate mt-0.5">${info}</div>
     </div>
     <div class="flex items-center bg-white border border-slate-200 rounded-xl shrink-0">
       <button type="button" onclick="entwurfSchritt(${i},-1)" aria-label="weniger" class="w-8 h-8 text-slate-500 font-bold active:scale-90">−</button>
@@ -750,23 +839,27 @@ const mengeZahl = v => num(String(v ?? "").trim().replace(",", "."));
 function entwurfMenge(i, v) { if (S.entwurf[i]) { S.entwurf[i].menge = Math.max(0, mengeZahl(v)); zeichne(); } }
 function entwurfSchritt(i, d) { const z = S.entwurf[i]; if (!z) return; z.menge = Math.max(0, mengeZahl(z.menge) + d); zeichne(); }
 
-function scheinHtml(s) {
-  const erledigt = s.items.filter(z => z.abgehakt).length;
+function scheinGruppeHtml(gr) {
+  const alle = gr.scheine.flatMap(s => s.items.map(z => ({ s, z })));
+  const erledigt = alle.filter(x => x.z.abgehakt).length;
+  const ids = gr.scheine.map(s => s.id).join(",");
+  const leute = [...new Set(gr.scheine.map(s => s.benutzer).filter(Boolean))];
   return `<div class="bg-white border border-slate-200/80 rounded-2xl shadow-soft overflow-hidden">
     <div class="flex items-center justify-between px-4 py-3 border-b border-slate-100">
       <div class="min-w-0">
-        <h3 class="text-sm font-extrabold text-slate-900 flex items-center gap-1.5">${esc(nameOf(s.von_id))} <span class="text-slate-300">${IC.arrow}</span> ${esc(nameOf(s.nach_id))}</h3>
-        <p class="text-[11px] font-medium text-slate-400 mt-0.5">${s.items.length} ${s.items.length === 1 ? "Position" : "Positionen"} · ${erledigt} abgehakt${s.benutzer ? " · " + esc(s.benutzer) : ""}</p>
+        <h3 class="text-sm font-extrabold text-slate-900 flex items-center gap-1.5">${esc(nameOf(gr.von_id))} <span class="text-slate-300">${IC.arrow}</span> ${esc(nameOf(gr.nach_id))}</h3>
+        <p class="text-[11px] font-medium text-slate-400 mt-0.5">${alle.length} ${alle.length === 1 ? "Position" : "Positionen"} · ${erledigt} abgehakt${gr.scheine.length > 1 ? ` · ${gr.scheine.length} Scheine` : ""}${leute.length ? " · " + esc(leute.join(", ")) : ""}</p>
       </div>
-      <button type="button" onclick="scheinLoeschen(scheinById('${esc(s.id)}'))" aria-label="Lieferschein löschen" class="w-8 h-8 rounded-lg text-red-400 hover:bg-red-50 flex items-center justify-center active:scale-90 transition-all shrink-0">${IC.x}</button>
+      <button type="button" onclick="scheinGruppeLoeschen('${esc(ids)}')" aria-label="Lieferschein löschen" class="w-8 h-8 rounded-lg text-red-400 hover:bg-red-50 flex items-center justify-center active:scale-90 transition-all shrink-0">${IC.x}</button>
     </div>
     <div class="divide-y divide-slate-100">
-      ${s.items.map(z => `<div class="flex items-center gap-3 px-4 py-2.5">
+      ${alle.map(({ s, z }) => `<div class="flex items-center gap-3 px-4 py-2.5">
         <button type="button" onclick="haken(scheinById('${esc(s.id)}'),zeileById('${esc(s.id)}','${esc(z.id)}'),${!z.abgehakt})" aria-label="erledigt"
           class="w-6 h-6 rounded-lg border shrink-0 flex items-center justify-center transition-all ${z.abgehakt ? "bg-emerald-500 border-emerald-500 text-white" : "bg-white border-slate-300 text-transparent"}">${IC.check}</button>
         <div class="min-w-0 flex-1 ${z.abgehakt ? "line-through opacity-40" : ""}">
-          <div class="flex items-baseline gap-1.5">
-            <span class="font-mono font-bold text-xs text-slate-500 shrink-0">${esc(z.menge)} ${esc(z.artId ? (S.artikel.find(a => a.id === z.artId)?.einheit || "") : (z.einheit || ""))}</span>
+          <div class="flex items-center gap-1.5">
+            <span class="font-mono font-bold text-xs text-slate-500 shrink-0">${esc(z.menge)}</span>
+            ${einheitBadge(z.artId ? (S.artikel.find(a => a.id === z.artId)?.einheit || "") : (z.einheit || ""))}
             <span class="font-bold text-sm text-slate-900 truncate">${esc(zeilenName(z))}</span>
           </div>
           ${z.artId ? "" : `<div class="text-[11px] font-medium text-slate-400">Freitext · ohne Lagerbuchung</div>`}
@@ -774,7 +867,7 @@ function scheinHtml(s) {
       </div>`).join("")}
     </div>
     <div class="px-3 py-3 border-t border-slate-100">
-      <button type="button" ${S.busy || !erledigt ? "disabled" : ""} onclick="abschliessen(scheinById('${esc(s.id)}'))"
+      <button type="button" ${S.busy || !erledigt ? "disabled" : ""} onclick="abschliessenGruppe('${esc(ids)}')"
         class="w-full py-2.5 rounded-xl bg-blue-600 text-white text-xs font-bold transition-all active:scale-[0.98] disabled:bg-slate-300 flex items-center justify-center gap-1.5">${IC.check} Lieferung abgeschlossen</button>
     </div>
   </div>`;
@@ -797,8 +890,15 @@ function zeileArtikel(artId) {
 function zeileFrei() {
   const t = ($("frei")?.value || "").trim();
   if (!t) return;
-  S.entwurf.push({ artId: "", freitext: t, einheit: "", menge: 1 });
+  const e = ($("freiEinheit")?.value || "").trim();
+  const da = S.artikel.find(a => !a.deleted_at && normName(a.name) === normName(t));
+  // Gibt es den Artikel schon, direkt daran hängen – sonst als neuen Artikel vormerken
+  S.entwurf.push(da ? { artId: da.id, freitext: "", einheit: da.einheit || e, menge: 1 }
+                    : { artId: "", freitext: t, einheit: e, menge: 1 });
+  const felder = ["frei", "freiEinheit"];
+  felder.forEach(id => { const el = $(id); if (el) el.value = ""; });
   zeichne();
+  const f = $("frei"); if (f) f.focus();
 }
 // Nur die Trefferliste neu zeichnen — das Eingabefeld bleibt, damit Fokus und Tastatur erhalten bleiben
 function trefferHtml() {
@@ -809,7 +909,8 @@ function trefferHtml() {
   return `<div class="absolute left-0 right-0 bottom-full mb-1 z-20 bg-white border border-slate-200 rounded-xl shadow-floating overflow-hidden max-h-60 overflow-y-auto">
     ${treffer.map(a => `<button type="button" onmousedown="event.preventDefault()" onclick="zeileArtikel('${esc(a.id)}')" class="w-full flex items-center gap-2 px-3 py-2 text-left border-b border-slate-100 last:border-0 active:bg-slate-50">
       <span class="flex-1 min-w-0 text-xs font-bold text-slate-900 truncate">${esc(a.name)}</span>
-      <span class="text-[10px] font-medium text-slate-400 shrink-0">${esc(a.einheit || "")} · ${bestandVon(a.id, S.von)} im Lager</span>
+      ${einheitBadge(a.einheit)}
+      <span class="text-[10px] font-medium text-slate-400 shrink-0">${bestandVon(a.id, S.von)} im Lager</span>
     </button>`).join("")}
   </div>`;
 }
@@ -936,12 +1037,15 @@ function ekWahlHtml() {
 function ekVerlaufZeileHtml(p) {
   const an = p.status === "gekauft";
   const name = p.einkauf_artikel_id ? (ekArt(p.einkauf_artikel_id)?.name || p.einkauf_artikel_id) : p.freitext;
-  const einheit = p.einkauf_artikel_id ? (ekArt(p.einkauf_artikel_id)?.einheit || "") : "eigener Artikel";
+  const einheit = p.einkauf_artikel_id ? (ekArt(p.einkauf_artikel_id)?.einheit || "") : "";
   return `<div class="flex items-center gap-3 px-4 py-2.5">
     <span class="w-6 h-6 rounded-lg border shrink-0 flex items-center justify-center ${an ? "bg-emerald-500 border-emerald-500 text-white" : "bg-white border-slate-300 text-transparent"}">${IC.check}</span>
     <div class="min-w-0 flex-1">
-      <div class="font-bold text-sm text-slate-900 truncate">${esc(name)}</div>
-      <div class="text-[11px] font-medium text-slate-400 truncate">${esc(einheit)}${p.benutzer ? " · " + esc(p.benutzer) : ""}</div>
+      <div class="flex items-center gap-1.5">
+        <span class="font-bold text-sm text-slate-900 truncate">${esc(name)}</span>
+        ${einheitBadge(einheit)}
+      </div>
+      ${p.benutzer ? `<div class="text-[11px] font-medium text-slate-400 truncate">${esc(p.benutzer)}</div>` : ""}
     </div>
     <span class="font-mono font-bold text-sm text-slate-700 shrink-0">${esc(p.menge || "")}</span>
     <span class="text-[10px] font-bold uppercase shrink-0 ${an ? "text-emerald-600" : "text-amber-600"}">${an ? "gekauft" : "offen"}</span>
@@ -954,8 +1058,11 @@ function ekZeileHtml(a, p) {
     <button type="button" ${p ? "" : "disabled"} onclick="ekGekauft(posById('${p ? esc(p.id) : ""}'),${!an})" aria-label="gekauft"
       class="w-6 h-6 rounded-lg border shrink-0 flex items-center justify-center transition-all disabled:opacity-30 ${an ? "bg-emerald-500 border-emerald-500 text-white" : "bg-white border-slate-300 text-transparent"}">${IC.check}</button>
     <div class="min-w-0 flex-1 ${an ? "line-through opacity-40" : ""}">
-      <div class="font-bold text-sm text-slate-900 truncate">${esc(a.name)}</div>
-      <div class="text-[11px] font-medium text-slate-400 truncate">${esc(a.einheit)}${a.hinweis ? " · " + esc(a.hinweis) : ""}</div>
+      <div class="flex items-center gap-1.5">
+        <span class="font-bold text-sm text-slate-900 truncate">${esc(a.name)}</span>
+        ${einheitBadge(a.einheit)}
+      </div>
+      ${a.hinweis ? `<div class="text-[11px] font-medium text-slate-400 truncate">${esc(a.hinweis)}</div>` : ""}
     </div>
     <div class="flex items-center bg-slate-50 border border-slate-200 rounded-xl shrink-0">
       <button type="button" onclick="ekSchritt('${esc(a.id)}',-1)" aria-label="weniger" class="w-8 h-8 text-slate-500 font-bold active:scale-90">−</button>
