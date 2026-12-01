@@ -178,7 +178,6 @@ function editArtikel(id) {
   const a = id ? D.artikel.find(x=>x.id===id) : null;
   const f = a ? JSON.parse(JSON.stringify(a)) : {id:uid(),name:"",name_vi:"",sku:"",barcodes:[],kategorien:[],bilder:[],beschreibung:"",beschreibung_vi:"",lagerort:{},istBestand:{},sollBestand:{},mindestmenge:{},einheit:"Stk.",packUnit:"",packSize:0,lieferanten:[]};
   const title = a ? t("c.edit") : t("c.new");
-  const units = ["Stk.","kg","g","L","ml","Fl.","Pkg.","Dose","Karton"];
 
   let h = `<div class="mo-ov" onclick="closeModal()"><div class="mo mo-w" onclick="event.stopPropagation()"><div class="mo-h"><div class="mo-ti">${title} ${t("c.article")}</div><button class="bi" onclick="closeModal()">✕</button></div><div class="mo-b" id="artEditBody">`;
 
@@ -186,7 +185,7 @@ function editArtikel(id) {
   h += `<div class="g2"><div class="fg"><label>${t("a.namede")} *</label><input class="inp" id="ae_name" value="${esc(f.name)}"></div><div class="fg"><label>${t("a.namevi")}</label><input class="inp" id="ae_name_vi" value="${esc(f.name_vi||"")}" placeholder="Tên sản phẩm..."></div></div>`;
 
   // SKU, Unit, Pack
-  h += `<div class="g3"><div class="fg"><label>SKU</label><input class="inp" id="ae_sku" value="${esc(f.sku)}"></div><div class="fg"><label>${LANG==="vi"?"ĐV cơ bản":"Einheit"}</label><select class="sel" id="ae_einheit">${units.map(u=>`<option ${f.einheit===u?"selected":""}>${u}</option>`).join("")}</select></div><div class="fg"><label>${t("a.packunit")}</label><input class="inp" id="ae_packUnit" value="${esc(f.packUnit||"")}" placeholder="Karton, Kiste..."></div></div>`;
+  h += `<div class="g3"><div class="fg"><label>SKU</label><input class="inp" id="ae_sku" value="${esc(f.sku)}"></div><div class="fg"><label>${LANG==="vi"?"ĐV cơ bản":"Einheit"}</label><select class="sel" id="ae_einheit">${einheitOptionen(f.einheit)}</select></div><div class="fg"><label>${t("a.packunit")}</label><input class="inp" id="ae_packUnit" value="${esc(f.packUnit||"")}" placeholder="Karton, Kiste..."></div></div>`;
 
   // Barcodes
   h += `<div class="fg"><label>Barcodes / EAN</label><div id="ae_barcodes" style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:4px">`;

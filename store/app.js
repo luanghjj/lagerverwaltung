@@ -842,8 +842,8 @@ function neuScheinHtml(tage) {
       <div class="flex gap-2">
         <input type="text" id="frei" placeholder="Neuer Artikel"
           class="flex-1 min-w-0 px-2.5 py-2 bg-white border border-slate-200 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"/>
-        <input type="text" id="freiEinheit" placeholder="Einheit"
-          class="w-[74px] shrink-0 px-2.5 py-2 bg-white border border-slate-200 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"/>
+        <select id="freiEinheit" aria-label="Einheit"
+          class="w-[82px] shrink-0 pl-2 pr-6 py-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500">${einheitOptionen("")}</select>
         <button type="button" onclick="zeileFrei()"
           class="px-3 py-2 rounded-xl bg-white border border-slate-200 text-slate-600 text-xs font-bold active:scale-[0.97] transition-all shrink-0">+ Neu</button>
       </div>
@@ -939,8 +939,8 @@ function zeileFrei() {
   // Gibt es den Artikel schon, direkt daran hängen – sonst als neuen Artikel vormerken
   S.entwurf.push(da ? { artId: da.id, freitext: "", einheit: da.einheit || e, menge: 1 }
                     : { artId: "", freitext: t, einheit: e, menge: 1 });
-  const felder = ["frei", "freiEinheit"];
-  felder.forEach(id => { const el = $(id); if (el) el.value = ""; });
+  const fe = $("frei"); if (fe) fe.value = "";
+  const ee = $("freiEinheit"); if (ee) ee.value = "Stk.";
   zeichne();
   const f = $("frei"); if (f) f.focus();
 }
