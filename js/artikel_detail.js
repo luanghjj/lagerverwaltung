@@ -185,7 +185,7 @@ function editArtikel(id) {
   h += `<div class="g2"><div class="fg"><label>${t("a.namede")} *</label><input class="inp" id="ae_name" value="${esc(f.name)}"></div><div class="fg"><label>${t("a.namevi")}</label><input class="inp" id="ae_name_vi" value="${esc(f.name_vi||"")}" placeholder="Tên sản phẩm..."></div></div>`;
 
   // SKU, Unit, Pack
-  h += `<div class="g3"><div class="fg"><label>SKU</label><input class="inp" id="ae_sku" value="${esc(f.sku)}"></div><div class="fg"><label>${LANG==="vi"?"ĐV cơ bản":"Einheit"}</label><select class="sel" id="ae_einheit">${einheitOptionen(f.einheit)}</select></div><div class="fg"><label>${t("a.packunit")}</label><input class="inp" id="ae_packUnit" value="${esc(f.packUnit||"")}" placeholder="Karton, Kiste..."></div></div>`;
+  h += `<div class="g3"><div class="fg"><label>SKU</label><input class="inp" id="ae_sku" value="${esc(f.sku)}"></div><div class="fg"><label>${LANG==="vi"?"ĐV cơ bản":"Einheit"}</label><select class="sel" id="ae_einheit">${einheitOptionen(f.einheit)}</select></div><div class="fg"><label>${t("a.packunit")}</label><select class="sel" id="ae_packUnit">${gebindeOptionen(f.packUnit)}</select></div></div>`;
 
   // Barcodes
   h += `<div class="fg"><label>Barcodes / EAN</label><div id="ae_barcodes" style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:4px">`;

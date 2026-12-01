@@ -1,5 +1,5 @@
 // ═══ サービスワーカー — 在庫管理 PWA ═══
-const CACHE_NAME = 'lager-v3.5.6';
+const CACHE_NAME = 'lager-v3.5.7';
 const ASSETS = [
   './',
   './index.html',
