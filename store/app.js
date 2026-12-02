@@ -82,6 +82,18 @@ const standort = id => S.standorte.find(s => s.id === id);
 const nameOf = id => standort(id)?.name || "?";
 const normName = s => String(s || "").toLowerCase().normalize("NFD")
   .replace(/[̀-ͯ]/g, "").replace(/đ/g, "d").replace(/[^a-z0-9]+/g, " ").trim();
+// Sicherheitsnetz: lädt js/einheiten.js nicht (Netzfehler, alte Cache-Version),
+// bleibt die Lieferung bedienbar statt weiß stehenzubleiben. Liste = js/einheiten.js.
+if (typeof einheitOptionen !== "function") {
+  window.einheitOptionen = function (aktuell) {
+    const BAS = ["Stk.", "kg", "g", "L", "ml", "Fl.", "Pkg.", "Dose", "Karton", "Eimer", "Bund"];
+    const a = String(aktuell || "").trim();
+    const liste = a && !BAS.includes(a) ? [...BAS, a] : BAS;
+    const e = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+    return liste.map(u => `<option value="${e(u)}"${u === (a || "Stk.") ? " selected" : ""}>${e(u)}</option>`).join("");
+  };
+}
+
 // Einheit als eigene, gut lesbare Marke statt grauem Fließtext
 function einheitBadge(e) {
   const t = String(e || "").trim();
@@ -530,10 +542,21 @@ function zeichne() {
   const katTop = $("ekKatalog")?.scrollTop || 0;
   const termin = naechsterTermin();
   const fehler = S.fehler ? `<div class="mx-4 mt-3 px-3.5 py-2.5 rounded-2xl bg-red-50 border border-red-200 text-red-700 text-xs font-semibold">${esc(S.fehler)}</div>` : "";
-  if (S.screen === "einkauf") app.innerHTML = einkaufHtml(ekTag(), fehler);
-  else if (S.screen === "lieferung") app.innerHTML = lieferungHtml(termin, fehler);
-  else if (S.screen === "admin" && S.admin) app.innerHTML = adminHtml(termin, fehler);
-  else app.innerHTML = homeHtml(termin);
+  try {
+    if (S.screen === "einkauf") app.innerHTML = einkaufHtml(ekTag(), fehler);
+    else if (S.screen === "lieferung") app.innerHTML = lieferungHtml(termin, fehler);
+    else if (S.screen === "admin" && S.admin) app.innerHTML = adminHtml(termin, fehler);
+    else app.innerHTML = homeHtml(termin);
+  } catch (e) {
+    // Nie eine leere Seite: Fehler sichtbar machen und Neuladen anbieten
+    console.error("zeichne:", e);
+    app.innerHTML = `<div class="flex-1 flex flex-col justify-center px-6 text-center">
+      <p class="text-base font-extrabold text-slate-900">Anzeige fehlgeschlagen</p>
+      <p class="mt-2 text-xs text-slate-500">${esc(e.message || String(e))}</p>
+      <button type="button" onclick="location.reload()" class="mt-4 mx-auto px-5 py-2.5 rounded-2xl bg-blue-600 text-white text-sm font-bold">Neu laden</button>
+    </div>`;
+    return;
+  }
   const kat = $("ekKatalog"); if (kat) kat.scrollTop = katTop;
 }
 function screen(name) { if (name === "einkauf") { S.ekDatum = ""; S.ekWahl = false; } if (name === "lieferung") { S.lfDatum = ""; S.lfWahl = false; } S.screen = name; S.fehler = ""; S.suche = ""; S.sucheOffen = false; zeichne(); }
@@ -1142,7 +1165,13 @@ function posById(id) { return S.einkaufPos.find(p => p.id === id); }
 
 async function start() {
   $("app").innerHTML = `<div class="flex-1 flex items-center justify-center text-sm font-semibold text-slate-400">Wird geladen …</div>`;
-  try { await lade(); }
+  let uhr;
+  try {
+    await Promise.race([
+      lade(),
+      new Promise((_, rej) => { uhr = setTimeout(() => rej(new Error("Zeitüberschreitung – die Verbindung ist zu langsam. Bitte erneut versuchen.")), 15000); })
+    ]);
+  }
   catch (e) {
     const fehlt = /liefertermine|einkauf_positionen|liefer_datum|freitext|abgehakt/i.test(e.message);
     $("app").innerHTML = `<div class="flex-1 flex flex-col justify-center px-6 text-center">
@@ -1152,6 +1181,7 @@ async function start() {
     </div>`;
     return;
   }
+  finally { clearTimeout(uhr); }
   S.name = localStorage.getItem(NAME_KEY) || "";
   S.admin = localStorage.getItem(ADMIN_KEY) === "1";
   if (!S.name) nameMaske(); else zeichne();
