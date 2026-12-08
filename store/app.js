@@ -70,6 +70,7 @@ const S = {
   ekWahl: false, ekVerlauf: false, ekVerlaufLaedt: false,
   // Lieferung: Hauptansicht = kommende Liefertage; lfDatum = vergangener Tag (Verlauf)
   lfDatum: "", lfWahl: false, lfVerlauf: null, lfVerlaufLaedt: false,
+  offen: "",            // aufgeklappte Zeile (voller Artikelname)
   busy: false, fehler: ""
 };
 
@@ -159,6 +160,23 @@ async function lade() {
   if (!S.von) S.von = S.standorte[0]?.id || "";
   if (!S.nach) S.nach = S.standorte.find(s => s.id !== S.von)?.id || "";
   if (!S.datum) S.datum = naechsterTermin();
+  tageSchliessen();
+}
+
+// Liefertag vorbei → Schein automatisch schließen. Nur wenn jede Position schon gebucht
+// ist (empfangen gesetzt) – sonst bleibt er sichtbar, damit nichts ungebucht verschwindet.
+async function tageSchliessen() {
+  const t = heute();
+  const faellig = S.scheine.filter(s => s.liefer_datum && s.liefer_datum < t);
+  const sicher = faellig.filter(s => s.items.every(z => z.empfangen != null));
+  if (!sicher.length) return;
+  const ids = sicher.map(s => s.id);
+  const { error } = await sb.from("transfers")
+    .update({ status: "empfangen", empfangen_von: "Automatisch geschlossen", empfangen_am: new Date().toISOString() })
+    .in("id", ids).eq("status", "geplant");
+  if (error) { S.fehler = "Automatisches Schließen fehlgeschlagen: " + error.message; return; }
+  S.scheine = S.scheine.filter(s => !ids.includes(s.id));
+  S.lfVerlauf = null;
 }
 
 function zeileAusDb(i) {
@@ -686,29 +704,32 @@ function adminHtml(termin, fehler) {
 
 // ── Lieferung: ein Schein = eine Route ──
 // Hauptansicht: nur kommende Liefertage. Vergangene Tage über die Datumsauswahl (Verlauf).
+// Kommende Liefertage: gesetzte Termine + Tage, für die schon Scheine geplant sind
+function lfKommendeTage() {
+  const t = heute();
+  return [...new Set([...kommendeTermine(), ...S.scheine.map(s => s.liefer_datum).filter(d => d && d >= t)])].sort();
+}
+// Angezeigter Tag = gewählter Liefertag (gleich für Formular und Liste)
+function lfTag() {
+  const tage = lfKommendeTage();
+  if (!tage.includes(S.datum)) S.datum = tage[0] || "";
+  return S.datum;
+}
 function lieferungHtml(termin, fehler) {
   if (S.lfDatum) return lfVerlaufHtml(termin, fehler);
-  const tage = kommendeTermine();
-  const t = heute();
-  const gruppen = {};
-  S.scheine.filter(s => s.liefer_datum >= t).forEach(s => { (gruppen[s.liefer_datum] = gruppen[s.liefer_datum] || []).push(s); });
-  const daten = Object.keys(gruppen).sort();
-  const altOffen = S.scheine.filter(s => s.liefer_datum < t).length;
+  const tage = lfKommendeTage();
+  const tag = lfTag();
+  // Nur die Scheine des gewählten Liefertags – nichts von anderen Tagen
+  const gruppen = nachRouteGruppen(S.scheine.filter(s => s.liefer_datum === tag));
   return `
-    ${kopf("Lieferung", "Ein Lieferschein pro Route", lfDatumKnopf(termin))}
+    ${kopf("Lieferung", "Ein Lieferschein pro Route", lfDatumKnopf(tag))}
     </header>
     ${fehler}
     <main class="flex-1 overflow-y-auto px-4 pt-3 pb-10 space-y-3 no-scrollbar">
-      ${altOffen ? `<button type="button" onclick="lfWahlOeffnen()" class="w-full text-left px-3.5 py-2.5 rounded-2xl bg-amber-50 border border-amber-100 text-amber-800 text-xs font-semibold">
-        ${altOffen} ${altOffen === 1 ? "Lieferschein" : "Lieferscheine"} aus vergangenen Tagen noch offen – antippen zum Ansehen</button>` : ""}
       ${neuScheinHtml(tage)}
-      ${daten.length ? daten.map(d => {
-        const gruppen2 = nachRouteGruppen(gruppen[d]);
-        return `
-        <h2 class="px-1 pt-2 text-[11px] font-bold uppercase tracking-wider ${d === termin ? "text-blue-600" : "text-slate-400"}">${esc(datumLang(d))}${d === termin ? " · nächste" : ""} · ${gruppen2.length}</h2>
-        ${gruppen2.map(scheinGruppeHtml).join("")}`;
-      }).join("")
-        : `<div class="px-1 py-6 text-center text-xs font-medium text-slate-300 italic">Noch keine Lieferung geplant</div>`}
+      ${tag ? `<h2 class="px-1 pt-2 text-[11px] font-bold uppercase tracking-wider text-blue-600">${esc(datumLang(tag))}${tag === termin ? " · nächste" : ""} · ${gruppen.length}</h2>` : ""}
+      ${gruppen.length ? gruppen.map(scheinGruppeHtml).join("")
+        : `<div class="px-1 py-6 text-center text-xs font-medium text-slate-300 italic">${tag ? "Für diesen Tag noch keine Lieferung geplant" : "Noch keine Lieferung geplant"}</div>`}
     </main>
     ${S.lfWahl ? lfWahlHtml() : ""}`;
 }
@@ -718,7 +739,7 @@ function lfVerlaufHtml(termin, fehler) {
   const offen = nachRouteGruppen(S.scheine.filter(s => s.liefer_datum === d));
   const fertig = nachRouteGruppen((S.lfVerlauf || []).filter(s => s.liefer_datum === d && s.status !== "geplant"));
   return `
-    ${kopf("Lieferung", "Verlauf", lfDatumKnopf(termin))}
+    ${kopf("Lieferung", "Verlauf", lfDatumKnopf(d))}
     </header>
     ${fehler}
     <main class="flex-1 overflow-y-auto px-4 pt-3 pb-10 space-y-3 no-scrollbar">
@@ -733,9 +754,9 @@ function lfVerlaufHtml(termin, fehler) {
     ${S.lfWahl ? lfWahlHtml() : ""}`;
 }
 function scheinGruppeFertigHtml(gr) {
-  const alle = gr.scheine.flatMap(s => s.items);
+  const alle = gr.scheine.flatMap(s => s.items.map(z => ({ s, z })));
   const leute = [...new Set(gr.scheine.map(s => s.empfangen_von).filter(Boolean))];
-  return `<div class="bg-white border border-slate-200/80 rounded-2xl shadow-soft overflow-hidden">
+  return `<div class="bg-white border border-slate-200/80 rounded-2xl shadow-soft">
     <div class="flex items-center justify-between gap-2 px-4 py-3 border-b border-slate-100">
       <div class="min-w-0">
         <h3 class="text-sm font-extrabold text-slate-900 flex items-center gap-1.5">${esc(nameOf(gr.von_id))} <span class="text-slate-300">${IC.arrow}</span> ${esc(nameOf(gr.nach_id))}</h3>
@@ -744,10 +765,10 @@ function scheinGruppeFertigHtml(gr) {
       <span class="shrink-0 text-[10px] font-bold uppercase text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full">gebucht</span>
     </div>
     <div class="divide-y divide-slate-100">
-      ${alle.map(z => `<div class="flex items-center gap-1.5 px-4 py-2.5">
+      ${alle.map(({ s, z }) => `<div class="flex items-center gap-1.5 px-4 py-2.5">
         <span class="font-mono font-bold text-xs text-slate-500 shrink-0">${esc(z.menge)}</span>
         ${einheitBadge(z.artId ? (S.artikel.find(a => a.id === z.artId)?.einheit || "") : (z.einheit || ""))}
-        <span class="font-bold text-sm text-slate-900 truncate">${esc(zeilenName(z))}</span>
+        <span class="min-w-0">${zeilenNameHtml("v" + s.id + z.id, zeilenName(z))}</span>
         ${z.artId ? "" : `<span class="text-[11px] font-medium text-slate-400 shrink-0">· Freitext</span>`}
       </div>`).join("")}
     </div>
@@ -779,7 +800,8 @@ async function lfWahlOeffnen() {
   } catch (e) { S.fehler = e.message; }
   S.lfVerlaufLaedt = false; zeichne();
 }
-function lfTagWaehlen(d) { S.lfDatum = d; S.lfWahl = false; zeichne(); }
+function lfTagWaehlen(d) { S.lfDatum = d; S.lfWahl = false; S.offen = ""; zeichne(); }
+function lfTagSetzen(d) { S.datum = d; S.lfDatum = ""; S.lfWahl = false; S.offen = ""; zeichne(); }
 function lfWahlHtml() {
   const t = heute();
   const tage = {};
@@ -793,11 +815,14 @@ function lfWahlHtml() {
     <span class="text-sm font-bold text-slate-900">${d}</span>
     <span class="text-[11px] font-semibold text-slate-400">${rechts}</span>
   </button>`;
+  const kommende = lfKommendeTage();
   return `<div class="fixed inset-0 z-[300] bg-slate-900/50 backdrop-blur-sm flex items-end sm:items-center justify-center p-4" onclick="if(event.target===this){S.lfWahl=false;zeichne()}">
     <div class="w-full max-w-sm bg-white rounded-3xl shadow-floating overflow-hidden max-h-[80vh] flex flex-col">
       <div class="px-5 pt-5 pb-2"><h3 class="text-base font-extrabold text-slate-900">Liefertag wählen</h3></div>
       <div class="overflow-y-auto no-scrollbar pb-3">
-        <div class="divide-y divide-slate-100">${zeile(naechst ? "Kommende Lieferungen" : "Kommende Lieferungen", naechst ? "ab " + esc(datumLang(naechst)) : "", "lfTagWaehlen('')", !S.lfDatum)}</div>
+        <div class="divide-y divide-slate-100">${kommende.map(d => zeile(esc(datumLang(d)) + (d === naechst ? ` <span class="ml-1 text-[10px] font-bold uppercase text-blue-600">nächste</span>` : ""),
+          "", `lfTagSetzen('${esc(d)}')`, !S.lfDatum && d === S.datum)).join("")
+          || zeile("Keine kommenden Lieferungen", "", "lfTagWaehlen('')", false)}</div>
         <p class="px-5 pt-3 pb-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">Verlauf</p>
         <div class="divide-y divide-slate-100">${S.lfVerlaufLaedt ? `<p class="px-5 py-2 text-xs text-slate-400">Wird geladen …</p>`
           : vergangen.map(d => zeile(esc(datumLang(d)) + (d === t ? ` <span class="ml-1 text-[10px] font-bold uppercase text-blue-600">heute</span>` : ""),
@@ -830,7 +855,7 @@ function scheinGruppeByIds(ids) {
 function neuScheinHtml(tage) {
   const ziele = S.standorte.filter(s => s.id !== S.von);
   const pill = (an, farbe) => `flex-1 py-2 rounded-xl text-xs font-bold border transition-all ${an ? `bg-${farbe}-600 text-white border-${farbe}-600` : "bg-white text-slate-500 border-slate-200"}`;
-  return `<div class="bg-white border border-slate-200/80 rounded-2xl shadow-soft overflow-hidden">
+  return `<div class="bg-white border border-slate-200/80 rounded-2xl shadow-soft">
     <div class="px-4 py-3 border-b border-slate-100">
       <h2 class="text-sm font-extrabold tracking-tight text-slate-900">Neuer Lieferschein</h2>
       <p class="text-[11px] font-medium text-slate-400 mt-0.5">Eine Route, ein Liefertag</p>
@@ -879,13 +904,20 @@ function neuScheinHtml(tage) {
   </div>`;
 }
 
+function zeilenNameHtml(schluessel, name) {
+  const voll = S.offen === schluessel;
+  return `<button type="button" onclick="event.stopPropagation();nameZeigen('${esc(schluessel)}')" aria-expanded="${voll}"
+    class="text-left font-bold text-sm text-slate-900 ${voll ? "whitespace-normal break-words" : "truncate"}">${esc(name)}</button>`;
+}
+function nameZeigen(k) { S.offen = S.offen === k ? "" : k; zeichne(); }
+
 function entwurfZeileHtml(z, i) {
   const einheit = z.artId ? (S.artikel.find(a => a.id === z.artId)?.einheit || "") : (z.einheit || "");
   const info = z.artId ? `${bestandVon(z.artId, S.von)} im Lager` : "Neu · wird beim Planen gespeichert";
   return `<div class="flex items-center gap-2 px-3 py-2 bg-slate-50 border border-slate-200/80 rounded-xl">
     <div class="min-w-0 flex-1">
       <div class="flex items-center gap-1.5">
-        <span class="text-xs font-bold text-slate-900 truncate">${esc(z.artId ? artikelName(z.artId) : z.freitext)}</span>
+        ${zeilenNameHtml("e" + i, z.artId ? artikelName(z.artId) : z.freitext)}
         ${einheitBadge(einheit)}
       </div>
       <div class="text-[10px] font-medium text-slate-400 truncate mt-0.5">${info}</div>
@@ -908,7 +940,7 @@ function scheinGruppeHtml(gr) {
   const erledigt = alle.filter(x => x.z.abgehakt).length;
   const ids = gr.scheine.map(s => s.id).join(",");
   const leute = [...new Set(gr.scheine.map(s => s.benutzer).filter(Boolean))];
-  return `<div class="bg-white border border-slate-200/80 rounded-2xl shadow-soft overflow-hidden">
+  return `<div class="bg-white border border-slate-200/80 rounded-2xl shadow-soft">
     <div class="flex items-center justify-between px-4 py-3 border-b border-slate-100">
       <div class="min-w-0">
         <h3 class="text-sm font-extrabold text-slate-900 flex items-center gap-1.5">${esc(nameOf(gr.von_id))} <span class="text-slate-300">${IC.arrow}</span> ${esc(nameOf(gr.nach_id))}</h3>
@@ -922,7 +954,7 @@ function scheinGruppeHtml(gr) {
           class="w-6 h-6 rounded-lg border shrink-0 flex items-center justify-center transition-all ${z.abgehakt ? "bg-emerald-500 border-emerald-500 text-white" : "bg-white border-slate-300 text-transparent"}">${IC.check}</button>
         <div class="min-w-0 flex-1 ${z.abgehakt ? "line-through opacity-40" : ""}">
           <div class="flex items-center gap-1.5">
-            <span class="font-bold text-sm text-slate-900 truncate">${esc(zeilenName(z))}</span>
+            <span class="min-w-0">${zeilenNameHtml(s.id + z.id, zeilenName(z))}</span>
             ${einheitBadge(z.artId ? (S.artikel.find(a => a.id === z.artId)?.einheit || "") : (z.einheit || ""))}
           </div>
           ${z.artId ? "" : `<div class="text-[11px] font-medium text-slate-400">Freitext · ohne Lagerbuchung</div>`}
